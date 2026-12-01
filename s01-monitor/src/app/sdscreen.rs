@@ -194,7 +194,7 @@ impl SdScreen {
                     self.list_error = Some(answer.problem());
                 }
             }
-            Kind::Mkdir | Kind::Delete | Kind::Format | Kind::Eject | Kind::Mount | Kind::Record | Kind::Auto => {
+            Kind::Mkdir | Kind::Delete | Kind::Format | Kind::Eject | Kind::Mount | Kind::Record | Kind::Auto | Kind::BusClock => {
                 if answer.ok() && answer.kind == Kind::Mount {
                     // The result shows in the card's state; say so only for a moment.
                     self.looking_until = Some(Instant::now() + LOOKING_FOR);
@@ -295,7 +295,7 @@ fn done_text(answer: &Answer) -> String {
         Kind::Delete => format!("Deleted {}.", sdcard::leaf(&answer.tag)),
         Kind::Format => "Formatting has started. It can take up to a minute; the card's state is shown below.".to_string(),
         Kind::Eject => "Ejected. It is safe to take the card out.".to_string(),
-        Kind::Record | Kind::Auto => String::new(),
+        Kind::Record | Kind::Auto | Kind::BusClock => String::new(),
         _ => "Done.".to_string(),
     }
 }
@@ -605,6 +605,21 @@ impl MonitorApp {
                     sdcard::send(sdcard::auto(automatic));
                 }
             });
+            if status.has_bus_option {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(18.0);
+                    let mut from_battery = status.bus_option;
+                    if ui
+                        .add_enabled(status.auto, egui::Checkbox::new(&mut from_battery, "When no phone has set the time, take it from the battery's clock"))
+                        .on_hover_text(
+                            "For recordings the unit starts by itself. The unit reads the battery's clock from the bus and waits up to 1.5 seconds for it at the start, so the file is named and timed from its first line. A phone that connects later sets the time instead.",
+                        )
+                        .changed()
+                    {
+                        sdcard::send(sdcard::bus_clock(from_battery));
+                    }
+                });
+            }
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
@@ -613,11 +628,28 @@ impl MonitorApp {
                 .size(12.0)
                 .color(MUTED),
             );
-            if !status.clock {
+            if status.clock_src == "battery" {
                 ui.label(
                     RichText::new(
-                        "The unit's clock is not set yet. Until a page sets it, recordings are numbered (rec-0001.log) and their times count from power-up.",
+                        "The unit is using the battery's clock, because no page has set the time. Recordings are named from it (20261119_214501.log); a page that connects sets the time instead.",
                     )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            } else if !status.clock {
+                let hint = if status.has_bus_option && status.bus_option && status.auto {
+                    if status.bus_seen {
+                        " A recording the unit starts by itself will take the time from the battery's clock."
+                    } else {
+                        " The battery's clock has not been seen on the bus yet (it needs the bus, and a battery clock that has been set)."
+                    }
+                } else {
+                    ""
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "The unit's clock is not set yet. Until a page sets it, recordings are numbered (rec-0001.log) and their times count from power-up.{hint}"
+                    ))
                     .size(12.0)
                     .color(WARN),
                 );

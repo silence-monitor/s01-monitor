@@ -3,7 +3,8 @@
 It answers the same endpoints as the firmware (firmware/main/sd_card.cpp) with
 the same text, so the browser app's SD card screen can be tried with no
 hardware: /info, /time and /sd/status, /sd/list, /sd/file (GET and PUT),
-/sd/delete, /sd/mkdir, /sd/format, /sd/eject, /sd/mount, /sd/record, /sd/auto, /sd/mark.
+/sd/delete, /sd/mkdir, /sd/format, /sd/eject, /sd/mount, /sd/record, /sd/auto, /sd/busclock,
+/sd/mark.
 
 The "card" is a folder on this computer. Recording writes the frames the bridge
 is playing into /recordings in the app's own capture format, as the unit does.
@@ -12,6 +13,7 @@ Standard library only. Not the firmware: it checks paths the same way, but it
 does not model every timing.
 """
 import asyncio
+import calendar
 import os
 import re
 import shutil
@@ -59,6 +61,13 @@ class FakeCard:
         self.auto = False
         self.clock = False
         self.offset = 0
+        self.bus_option = False      # auto recordings may take the time from the battery
+        self.bus_seen = False        # a usable battery time was seen on the bus
+        self.bus_offset = 0          # battery time in ms minus this computer's time in ms
+        self.clock_from_bus = False
+        self.rec_auto = False        # the wanted recording was started by itself
+        self.pending = []            # frames held while waiting for the battery's time
+        self.pending_since = None
         self.rec_file = ""
         self.rec_frames = 0
         self.rec_bytes = 0
@@ -83,33 +92,75 @@ class FakeCard:
 
     # -- the recorder ----------------------------------------------------------
 
+    def note_battery_clock(self, frame):
+        """A 0x200 frame with a valid, plausible time (see sdp::bus_clock_seconds)."""
+        m = re.fullmatch(r"t200([0-8])([0-9A-Fa-f]*)", frame.strip())
+        if not m or len(m.group(2)) < 14:
+            return
+        data = bytes.fromhex(m.group(2)[:14])
+        if not data[0] & 0x02:
+            return
+        try:
+            digits = [int(f"{b:02x}") for b in data[1:]]   # BCD: every nibble must be a digit
+            hour, minute, second, day, month, year = digits
+            when = time.struct_time((2000 + year, month, day, hour, minute, second, 0, 0, 0))
+            seconds = calendar.timegm(when)
+            assert 2000 + year >= 2026 and hour < 24 and minute < 60 and second < 60
+            assert time.gmtime(seconds)[:6] == (2000 + year, month, day, hour, minute, second)
+        except (ValueError, AssertionError, OverflowError):
+            return
+        self.bus_offset = seconds * 1000 - int(time.time() * 1000)
+        self.bus_seen = True
+
     def log(self, text):
         """Called with each slcan text the bridge broadcasts."""
+        for frame in text.replace("\r", "\n").split("\n"):
+            if frame.strip().lower().startswith("t200"):
+                self.note_battery_clock(frame)
         if not (self.want_record and self.state == "ready"):
             return
         lines = []
         for frame in text.replace("\r", "\n").split("\n"):
             m = re.fullmatch(r"t([0-9A-Fa-f]{3})([0-8])([0-9A-Fa-f]*)", frame.strip())
             if m:
-                lines.append(m)
-        if not lines:
+                lines.append((time.time(), m))
+        if not lines and not self.pending:
             return
         if self.rec_handle is None:
+            # A recording the unit started by itself, with the option on and no page having
+            # set the time, waits up to 1.5 s for the battery's time, holding its frames.
+            if self.rec_auto and self.bus_option and not self.clock:
+                if self.bus_seen:
+                    self.offset, self.clock, self.clock_from_bus = self.bus_offset, True, True
+                else:
+                    if self.pending_since is None:
+                        self.pending_since = time.time()
+                    self.pending += lines
+                    if time.time() - self.pending_since < 1.5:
+                        return
+                    lines = []   # the wait is over: no usable battery time, the file is numbered
+            lines = self.pending + lines
+            self.pending, self.pending_since = [], None
             os.makedirs(self.full("/recordings"), exist_ok=True)
             if self.clock:
-                name = "rec-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime(self.local_ms() / 1000)) + ".log"
+                name = time.strftime("%Y%m%d_%H%M%S", time.gmtime(self.local_ms() / 1000)) + ".log"
             else:
                 self.sequence += 1
                 name = f"rec-{self.sequence:04d}.log"
             self.rec_file = "/recordings/" + name
             self.rec_handle = open(self.full(self.rec_file), "a")
-            self.rec_handle.write("# recording from the unit's SD card, 250 kbit/s\n")
+            started = "at power-up"
+            if self.clock:
+                started = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(self.local_ms() / 1000))
+                if self.clock_from_bus:
+                    started += " (the battery's clock)"
+            self.rec_handle.write(f"# recording from the unit's SD card, 250 kbit/s, started {started}\n")
             self.rec_frames = 0
             self.rec_bytes = 0
             print(f"[card] recording to {self.rec_file}", flush=True)
-        ms = self.local_ms()
-        stamp = time.strftime("%H:%M:%S", time.gmtime(ms / 1000)) + f".{ms % 1000:03d}"
-        for m in lines:
+        for when, m in lines:
+            ms = int(when * 1000) + (self.offset if self.clock else 0)
+            stamp = time.strftime("%H:%M:%S", time.gmtime(ms / 1000)) + f".{ms % 1000:03d}"
             data = " ".join(m.group(3)[i:i + 2].upper() for i in range(0, len(m.group(3)), 2))
             line = f"time:{stamp} RX: STDID:{int(m.group(1), 16):05X} data:{data}\n"
             self.rec_handle.write(line)
@@ -148,7 +199,7 @@ class FakeCard:
             offset = seconds * 1000 - int(time.time() * 1000)
             if not self.clock or abs(offset - self.offset) > 2000:
                 self.stop_recording()  # the times would jump: a new file is started
-            self.offset, self.clock = offset, True
+            self.offset, self.clock, self.clock_from_bus = offset, True, False   # a page's time wins
             reply(writer, "204 No Content")
         elif route == "/sd/status":
             reply(writer, "200 OK", self.status_text().encode())
@@ -179,7 +230,7 @@ class FakeCard:
                 if self.state != "ready":
                     reply(writer, "409 Conflict", b"there is no card ready to record to")
                     return
-                self.want_record, self.hold = True, False
+                self.want_record, self.hold, self.rec_auto = True, False, False
             else:
                 self.want_record, self.hold = False, True
                 self.stop_recording()
@@ -199,12 +250,15 @@ class FakeCard:
         elif route == "/sd/auto" and method == "POST":
             self.auto = query.get("on") == "1"
             reply(writer, "204 No Content")
+        elif route == "/sd/busclock" and method == "POST":
+            self.bus_option = query.get("on") == "1"
+            reply(writer, "204 No Content")
         else:
             reply(writer, "404 Not Found", b"no such endpoint")
 
     def status_text(self):
         if self.auto and not self.hold and self.state == "ready" and not self.want_record:
-            self.want_record = True
+            self.want_record, self.rec_auto = True, True
         ready = self.state == "ready"
         used = self.used() if ready else 0
         card = ("SD16G", "SDHC", CAPACITY) if self.state in ("ready", "formatting") else ("", "", 0)
@@ -214,7 +268,9 @@ class FakeCard:
             f"space_known {1 if ready else 0}\nbusy {self.busy}\nbusy_done {self.done}\nbusy_total {self.total}\n"
             f"recording {1 if self.recording else 0}\nrecord_wanted {1 if self.want_record else 0}\n"
             f"record_file {self.rec_file}\nrecord_frames {self.rec_frames}\nrecord_bytes {self.rec_bytes}\n"
-            f"record_lost 0\nauto {1 if self.auto else 0}\nclock {1 if self.clock else 0}\nheap_free 91000\n"
+            f"record_lost 0\nauto {1 if self.auto else 0}\nclock {1 if self.clock else 0}\n"
+            f"clock_src {'none' if not self.clock else 'battery' if self.clock_from_bus else 'page'}\n"
+            f"bus_option {1 if self.bus_option else 0}\nbus_seen {1 if self.bus_seen else 0}\nheap_free 91000\n"
         )
 
     def not_ready(self, writer, reply):

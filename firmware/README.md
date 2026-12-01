@@ -28,8 +28,8 @@ scooter's CAN bus to it. Decoding happens in the browser.
   | Endpoint | What |
   | --- | --- |
   | `GET /info` | `version`, `hardware`, `sd 0/1` (the page shows the SD screen only if `sd 1`) |
-  | `POST /time?local=SECONDS` | sets the unit's clock from the page's local time |
-  | `GET /sd/status` | state (`ready`, `nocard`, `nofs`, `toobig`, `ejected`, `formatting`), card, space, the running job, the recording, free heap |
+  | `POST /time?local=SECONDS` | sets the unit's clock from the page's local time (a page's time always wins over the battery's) |
+  | `GET /sd/status` | state (`ready`, `nocard`, `nofs`, `toobig`, `ejected`, `formatting`), card, space, the running job, the recording, the clock (`clock_src` is `none`, `page` or `battery`; `bus_option`, `bus_seen`), free heap |
   | `GET /sd/list?path=` | a folder, tab-separated, at most 300 items |
   | `GET /sd/file?path=` | download (runs in the worker task) |
   | `PUT /sd/file?path=` | upload, written as `.part` and renamed when whole |
@@ -37,6 +37,7 @@ scooter's CAN bus to it. Decoding happens in the browser.
   | `POST /sd/format`, `/sd/eject`, `/sd/mount` | format (refused while recording), let go of the card, look again |
   | `POST /sd/mark?text=` | puts a `# MARK` line into the recording being written (409 if none) |
   | `POST /sd/record?on=1/0`, `/sd/auto?on=1/0` | start or stop the recording, start it by itself when there is a card (kept in `nvs`) |
+  | `POST /sd/busclock?on=1/0` | an option for recordings started by itself: with no page having set the time, take it from the battery's clock (frame `0x200`, read whatever the option says; used only if marked valid, a real date and not before 2026). The recorder then waits up to 1.5 s for the first such frame before it opens the file, the frames held in the message buffer, so the file is named `YYYYMMDD_hhmmss.log` from its first line. Kept in `nvs`, off by default |
 
   How it holds together: a manager task owns mounting and notices a lost card
   (no card-detect pin, so it asks the card for its status every 2 s); anything

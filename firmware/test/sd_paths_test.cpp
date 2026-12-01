@@ -28,7 +28,8 @@ int main()
     // Paths that are fine.
     EXPECT(path("/"));
     EXPECT(path("/a"));
-    EXPECT(path("/rec-20261119-214501.log"));
+    EXPECT(path("/20261119_214501.log"));
+    EXPECT(path("/rec-0007.log"));
     EXPECT(path("/folder/sub folder/file name.txt"));
     EXPECT(path("/a.b.c"));
     EXPECT(path("/UPPER_lower-1 2"));
@@ -137,11 +138,47 @@ int main()
     EXPECT(c.year == 2024 && c.month == 3 && c.day == 1);
     char name[40];
     n = sdp::record_name(name, sizeof name, true, 1795124701, 0);
-    EXPECT(n == 23 && std::strcmp(name, "rec-20261119-214501.log") == 0);
+    EXPECT(n == 19 && std::strcmp(name, "20261119_214501.log") == 0);
     n = sdp::record_name(name, sizeof name, false, 0, 7);
     EXPECT(n == 12 && std::strcmp(name, "rec-0007.log") == 0);
     n = sdp::record_name(name, sizeof name, false, 0, 12345);   // wraps to four digits
     EXPECT(std::strcmp(name, "rec-2345.log") == 0);
+    n = sdp::record_name(name, sizeof name, true, 1709251199, 0);   // 2024-02-29 23:59:59
+    EXPECT(n == 19 && std::strcmp(name, "20240229_235959.log") == 0);
+
+    // The battery's clock frame (0x200).
+    {
+        const uint8_t good[7] = {0x03, 0x19, 0x31, 0x10, 0x23, 0x11, 0x26};   // 2026-11-23 19:31:10
+        EXPECT(sdp::bus_clock_seconds(good, 7, 2026) == 1795462270);
+        EXPECT(sdp::seconds_from(2026, 11, 19, 21, 45, 1) == 1795124701);
+        EXPECT(sdp::seconds_from(2024, 2, 29, 23, 59, 59) == 1709251199);
+        EXPECT(sdp::seconds_from(1970, 1, 1, 0, 0, 0) == 0);
+        EXPECT(sdp::bus_clock_seconds(good, 6, 2026) == -1);            // too short
+        EXPECT(sdp::bus_clock_seconds(good, 8, 2026) == 1795462270);    // extra bytes are ignored
+        EXPECT(sdp::bus_clock_seconds(good, 7, 2027) == -1);            // before the earliest year allowed
+        uint8_t bad[7];
+        std::memcpy(bad, good, 7);
+        bad[0] = 0x01;                                                  // not marked valid
+        EXPECT(sdp::bus_clock_seconds(bad, 7, 2026) == -1);
+        std::memcpy(bad, good, 7);
+        bad[1] = 0x24;                                                  // hour 24
+        EXPECT(sdp::bus_clock_seconds(bad, 7, 2026) == -1);
+        std::memcpy(bad, good, 7);
+        bad[2] = 0x6A;                                                  // not BCD
+        EXPECT(sdp::bus_clock_seconds(bad, 7, 2026) == -1);
+        std::memcpy(bad, good, 7);
+        bad[4] = 0x31;                                                  // 31 November
+        EXPECT(sdp::bus_clock_seconds(bad, 7, 2026) == -1);
+        std::memcpy(bad, good, 7);
+        bad[5] = 0x13;                                                  // month 13
+        EXPECT(sdp::bus_clock_seconds(bad, 7, 2026) == -1);
+        const uint8_t unset[7] = {0x03, 0x10, 0x30, 0x00, 0x03, 0x01, 0x01};   // 3 January 2001, marked valid
+        EXPECT(sdp::bus_clock_seconds(unset, 7, 2026) == -1);
+        const uint8_t leap_day[7] = {0x03, 0x23, 0x59, 0x59, 0x29, 0x02, 0x24};
+        EXPECT(sdp::bus_clock_seconds(leap_day, 7, 2024) == 1709251199);
+        const uint8_t not_leap[7] = {0x03, 0x00, 0x00, 0x00, 0x29, 0x02, 0x26};
+        EXPECT(sdp::bus_clock_seconds(not_leap, 7, 2026) == -1);       // 2026 has no 29 February
+    }
     EXPECT(sdp::path_ok((std::string("/") + name).c_str()));
     char date[24];
     n = sdp::date_text(date, sizeof date, 1795124701);

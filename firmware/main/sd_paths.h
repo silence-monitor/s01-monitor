@@ -308,8 +308,9 @@ inline void put2(char *out, int value)
     out[1] = static_cast<char>('0' + value % 10);
 }
 
-// "rec-20261119-214501.log" for a time that was set, "rec-0007.log" for a
-// sequence number when no time is known.
+// "20261119_214501.log" for a time that was set (the time first, so the files
+// sort by when they were made), "rec-0007.log" for a sequence number when no
+// time is known. Returns the length of the name.
 inline size_t record_name(char *out, size_t capacity, bool clock_known, int64_t local_seconds, unsigned sequence)
 {
     if (capacity < 32) {
@@ -317,18 +318,17 @@ inline size_t record_name(char *out, size_t capacity, bool clock_known, int64_t 
     }
     if (clock_known) {
         Calendar c = calendar_from(local_seconds);
-        memcpy(out, "rec-", 4);
-        out[4] = static_cast<char>('0' + (c.year / 1000) % 10);
-        out[5] = static_cast<char>('0' + (c.year / 100) % 10);
-        put2(out + 6, c.year);
-        put2(out + 8, c.month);
-        put2(out + 10, c.day);
-        out[12] = '-';
-        put2(out + 13, c.hour);
-        put2(out + 15, c.minute);
-        put2(out + 17, c.second);
-        memcpy(out + 19, ".log", 5);
-        return 23;
+        out[0] = static_cast<char>('0' + (c.year / 1000) % 10);
+        out[1] = static_cast<char>('0' + (c.year / 100) % 10);
+        put2(out + 2, c.year);
+        put2(out + 4, c.month);
+        put2(out + 6, c.day);
+        out[8] = '_';
+        put2(out + 9, c.hour);
+        put2(out + 11, c.minute);
+        put2(out + 13, c.second);
+        memcpy(out + 15, ".log", 5);
+        return 19;
     }
     memcpy(out, "rec-", 4);
     out[4] = static_cast<char>('0' + (sequence / 1000) % 10);
@@ -337,6 +337,55 @@ inline size_t record_name(char *out, size_t capacity, bool clock_known, int64_t 
     out[7] = static_cast<char>('0' + sequence % 10);
     memcpy(out + 8, ".log", 5);
     return 12;
+}
+
+// The reverse of calendar_from: seconds since 1970 for a calendar time.
+inline int64_t seconds_from(int year, int month, int day, int hour, int minute, int second)
+{
+    int64_t y = year - (month <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return days * 86400 + hour * 3600 + minute * 60 + second;
+}
+
+inline int bcd_value(uint8_t byte)
+{
+    return ((byte >> 4) > 9 || (byte & 0xF) > 9) ? -1 : (byte >> 4) * 10 + (byte & 0xF);
+}
+
+// The battery's clock frame (0x200): byte 0 is a status whose bit 1 means the
+// clock is valid, then hour, minute, second, day, month and a two-digit year,
+// each as BCD. Returns seconds since 1970 (a calendar time with no zone), or -1
+// for a frame that is too short, not marked valid, not BCD, not a real date, or
+// from before `min_year` (a battery clock that was never set can read 2001
+// while still being marked valid).
+inline int64_t bus_clock_seconds(const uint8_t *data, unsigned length, int min_year)
+{
+    if (length < 7 || (data[0] & 0x02) == 0) {
+        return -1;
+    }
+    int hour = bcd_value(data[1]);
+    int minute = bcd_value(data[2]);
+    int second = bcd_value(data[3]);
+    int day = bcd_value(data[4]);
+    int month = bcd_value(data[5]);
+    int short_year = bcd_value(data[6]);
+    if (hour < 0 || minute < 0 || second < 0 || day < 0 || month < 0 || short_year < 0) {
+        return -1;
+    }
+    int year = 2000 + short_year;
+    if (year < min_year || hour > 23 || minute > 59 || second > 59 || month < 1 || month > 12 || day < 1) {
+        return -1;
+    }
+    static const int days_in[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    if (day > days_in[month - 1] + (month == 2 && leap ? 1 : 0)) {
+        return -1;
+    }
+    return seconds_from(year, month, day, hour, minute, second);
 }
 
 // "2026-11-19 21:45:01" for a calendar time; "" (empty) for a date before 2020,

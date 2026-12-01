@@ -10,6 +10,44 @@ new version and an entry here, in the same commit. A new feature raises the
 middle number (0.3.0). A fix raises the last one (0.2.2). `cargo test` fails
 if the newest entry here does not match the version in `Cargo.toml`.
 
+## 0.18.0 (1 Dec 2026)
+
+Both changes come from a user who has the ESP32 unit on a scooter and noticed
+that recordings made with no phone connected were only numbered.
+
+**Added**
+- **An option to time recordings from the battery's clock.** On the SD card
+  screen, under "Start recording by itself", a new box: "When no phone has set the
+  time, take it from the battery's clock". It is off until you tick it, greyed out
+  until the box above it is ticked, and kept on the unit. For a recording the unit
+  starts by itself with no page having set the time, the unit now reads the
+  battery's clock from the bus (the `0x200` frame), waits up to 1.5 seconds for it
+  at the start while it holds the frames, and then names and times the file from
+  the battery's time, so even a recording made with no phone has a real name and
+  real times. Its first line says "(the battery's clock)". The battery's time is
+  used only if its clock is marked valid, is a real date and is not before 2026
+  (a battery whose clock was never set can read 2001), otherwise the file is
+  numbered as before. A phone's time always wins: when a page connects it sets the
+  time, with a new file if it differs by more than 2 seconds. The SD screen says
+  where the unit's clock came from. The unit reports `clock_src`, `bus_option` and
+  `bus_seen`, and has a new `POST /sd/busclock?on=` endpoint; a page talking to
+  older firmware does not show the box.
+
+**Changed**
+- **Recordings are named with the time first: `20261119_214501.log`** instead of
+  `rec-20261119-214501.log`, so files sort by when they were made. A recording
+  made with no time at all is still `rec-0007.log`. Files already on a card keep
+  their names.
+- The unit and the pretend card in `scripts/web_bridge.py --sd` behave the same
+  way (name, option, status lines).
+
+**Not tried on hardware.** The firmware compiles (the image still fits with about
+a quarter of its partition free) and the name format and the battery-clock reader
+have host tests; the whole thing was tried against the pretend card with a replay
+of a real unit recording that carries the battery's clock. It has not been flashed
+or run on a scooter. The unit needs this version's firmware and page (rebuild and
+flash) for any of it.
+
 ## 0.17.1 (23 Nov 2026)
 
 **Changed**

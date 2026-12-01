@@ -67,6 +67,15 @@ static constexpr size_t LIST_LIMIT = 300;
 static constexpr const char *NVS_NAMESPACE = "s01";
 static constexpr const char *NVS_AUTO_KEY = "sdauto";
 static constexpr const char *NVS_SEQ_KEY = "recseq";
+static constexpr const char *NVS_BUSCLOCK_KEY = "sdbclk";
+// The battery's clock frame, and the earliest year of its clock that is believed
+// (a battery that was never set can read 2001 while still being marked valid).
+static constexpr uint32_t BATTERY_CLOCK_ID = 0x200;
+static constexpr int BATTERY_CLOCK_MIN_YEAR = 2026;
+// How long a recording the unit starts by itself waits, with its frames held in
+// the buffer, for the first battery clock frame (they come once a second). The
+// 24 KB buffer holds about this much of even the busiest bus.
+static constexpr int64_t BATTERY_CLOCK_WAIT_MS = 1500;
 
 // ---- State ------------------------------------------------------------------
 
@@ -158,11 +167,18 @@ static void wait_until_empty()
 //
 // The unit has no clock of its own. The browser app sends its local time (as
 // seconds, taken as if it were UTC) and the unit counts from there until it is
-// powered off. File dates and the recorder's names and times use it.
+// powered off. File dates and the recorder's names and times use it. A page's
+// time always wins. As an option, a recording the unit starts by itself (with no
+// page having set the time) takes it from the battery's clock instead; the
+// battery's time is read from the bus whatever the option says, so the status
+// can show whether a usable one is there.
 
 static std::atomic<bool> g_clock_valid{false};
 static std::atomic<int64_t> g_wall_offset_ms{0};  // local time in ms minus uptime in ms
 static std::atomic<unsigned> g_clock_epoch{0};    // changes when the clock jumps
+static std::atomic<bool> g_clock_from_bus{false}; // the clock was taken from the battery, not set by a page
+static std::atomic<bool> g_bus_seen{false};       // a usable battery time has been read
+static std::atomic<int64_t> g_bus_offset_ms{0};   // the battery's time in ms minus uptime in ms at that frame
 
 static int64_t uptime_ms() { return esp_timer_get_time() / 1000; }
 
@@ -335,6 +351,8 @@ static void unmount_card()
 
 static std::atomic<bool> g_want_record{false};  // a person asked for a recording
 static std::atomic<bool> g_auto_record{false};  // start one whenever a card is ready
+static std::atomic<bool> g_bus_option{false};   // recordings started by "start by itself" may take their time from the battery
+static std::atomic<bool> g_rec_auto{false};     // the recording that is wanted was started by itself
 static std::atomic<bool> g_rec_active{false};
 static std::atomic<uint32_t> g_rec_frames{0};
 static std::atomic<uint64_t> g_rec_bytes{0};
@@ -861,8 +879,26 @@ static MessageBufferHandle_t g_log = nullptr;
 static QueueHandle_t g_marks = nullptr;  // markers waiting to go into the recording
 static std::atomic<bool> g_log_open{false};  // the recorder wants frames
 
+// Reads the battery's clock from its frame. Cheap, and done for every frame
+// with that identifier whether or not anything is recording.
+static void note_battery_clock(const twai_message_t &message)
+{
+    if (message.rtr || message.extd) {
+        return;
+    }
+    int64_t seconds = sdp::bus_clock_seconds(message.data, message.data_length_code, BATTERY_CLOCK_MIN_YEAR);
+    if (seconds < 0) {
+        return;
+    }
+    g_bus_offset_ms.store(seconds * 1000 - uptime_ms());
+    g_bus_seen.store(true);
+}
+
 void sd_log_frame(const twai_message_t &message)
 {
+    if (message.identifier == BATTERY_CLOCK_ID) {
+        note_battery_clock(message);
+    }
     if (!g_log_open.load(std::memory_order_relaxed)) {
         return;
     }
@@ -892,6 +928,24 @@ static unsigned next_sequence()
     return sequence;
 }
 
+// A recording the unit started by itself, with the option on and no page having
+// set the time: it should take the time from the battery.
+static bool wants_battery_clock()
+{
+    return g_rec_auto.load() && g_bus_option.load() && !g_clock_valid.load();
+}
+
+// Makes the battery's time the unit's clock (and the card's file dates).
+static void adopt_battery_clock()
+{
+    g_wall_offset_ms.store(g_bus_offset_ms.load());
+    g_clock_from_bus.store(true);
+    g_clock_valid.store(true);
+    struct timeval now = {static_cast<time_t>((uptime_ms() + g_bus_offset_ms.load()) / 1000), 0};
+    settimeofday(&now, nullptr);
+    ESP_LOGI(TAG, "the clock was taken from the battery");
+}
+
 // Opens a new recording file and writes its header. Returns null on failure.
 static FILE *open_recording(char *path_out, size_t capacity)
 {
@@ -908,14 +962,17 @@ static FILE *open_recording(char *path_out, size_t capacity)
     if (file == nullptr) {
         return nullptr;
     }
-    char started[24] = "at power-up";
+    char started[48] = "at power-up";
     if (known) {
-        sdp::date_text(started, sizeof started, local_seconds);
+        size_t written = sdp::date_text(started, sizeof started, local_seconds);
+        if (written > 0 && g_clock_from_bus.load()) {
+            snprintf(started + written, sizeof started - written, " (the battery's clock)");
+        }
     }
-    char header[200];
+    char header[240];
     int n = snprintf(header, sizeof header,
                      "# recording from the unit's SD card, 250 kbit/s, started %s\n"
-                     "# times are the clock time of the device that set the unit's clock, or time since the unit started\n",
+                     "# times are the clock time of the device (or the battery) that set the unit's clock, or time since the unit started\n",
                      started);
     fwrite(header, 1, static_cast<size_t>(n), file);
     return file;
@@ -931,6 +988,8 @@ static void recorder_run()
     unsigned clock_epoch = g_clock_epoch.load();
     uint32_t dropped_seen = g_dropped.load();
     bool failed = false;
+    int64_t battery_wait_started = 0;
+    bool battery_wait_over = false;
 
     auto flush = [&]() {
         if (file != nullptr && pending > 0) {
@@ -961,6 +1020,25 @@ static void recorder_run()
 
     g_log_open.store(true);
     while (!failed && g_want_record.load() && !g_abort.load() && state() == State::Ready) {
+        if (file == nullptr && !battery_wait_over && wants_battery_clock()) {
+            // Before the first file is opened, so that it is named and timed from its first line.
+            // The frames wait in the buffer; the wait starts with the first of them.
+            if (g_bus_seen.load()) {
+                adopt_battery_clock();
+            } else if (xMessageBufferIsEmpty(g_log)) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            } else {
+                if (battery_wait_started == 0) {
+                    battery_wait_started = uptime_ms();
+                }
+                if (uptime_ms() - battery_wait_started < BATTERY_CLOCK_WAIT_MS) {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                    continue;
+                }
+                battery_wait_over = true;  // no usable battery time: the file is numbered, as with no clock
+            }
+        }
         LogRecord record;
         size_t got = xMessageBufferReceive(g_log, &record, sizeof record, pdMS_TO_TICKS(200));
         if (got == sizeof record) {
@@ -1021,6 +1099,7 @@ static void recorder_task(void *)
             recorder_run();
             leave();
         } else if (g_auto_record.load() && !g_hold.load() && !g_want_record.load() && state() == State::Ready && !g_user_eject.load()) {
+            g_rec_auto.store(true);
             g_want_record.store(true);  // "start by itself" is on: record as soon as a card is ready
         }
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -1051,6 +1130,7 @@ static esp_err_t time_post(httpd_req_t *req)
     int64_t before = g_wall_offset_ms.load();
     g_wall_offset_ms.store(offset);
     g_clock_valid.store(true);
+    g_clock_from_bus.store(false);  // a page's time always wins
     if (!was_valid || (offset > before ? offset - before : before - offset) > 2000) {
         g_clock_epoch.fetch_add(1);
     }
@@ -1062,7 +1142,7 @@ static esp_err_t time_post(httpd_req_t *req)
 
 static esp_err_t status_get(httpd_req_t *req)
 {
-    char text[900];
+    char text[1000];
     State s = state();
     xSemaphoreTake(g_info_lock, portMAX_DELAY);
     int n = snprintf(text, sizeof text,
@@ -1091,6 +1171,9 @@ static esp_err_t status_get(httpd_req_t *req)
                   "record_lost %lu\n"
                   "auto %d\n"
                   "clock %d\n"
+                  "clock_src %s\n"
+                  "bus_option %d\n"
+                  "bus_seen %d\n"
                   "heap_free %u\n",
                   job_name(static_cast<Job>(g_busy.load())),
                   static_cast<unsigned long long>(g_done_bytes.load()),
@@ -1098,7 +1181,9 @@ static esp_err_t status_get(httpd_req_t *req)
                   g_rec_active.load() ? 1 : 0, g_want_record.load() ? 1 : 0, g_rec_path,
                   static_cast<unsigned long>(g_rec_frames.load()), static_cast<unsigned long long>(g_rec_bytes.load()),
                   static_cast<unsigned long>(g_dropped.load()), g_auto_record.load() ? 1 : 0,
-                  g_clock_valid.load() ? 1 : 0, static_cast<unsigned>(esp_get_free_heap_size()));
+                  g_clock_valid.load() ? 1 : 0,
+                  !g_clock_valid.load() ? "none" : g_clock_from_bus.load() ? "battery" : "page",
+                  g_bus_option.load() ? 1 : 0, g_bus_seen.load() ? 1 : 0, static_cast<unsigned>(esp_get_free_heap_size()));
     xSemaphoreGive(g_rec_lock);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1329,6 +1414,7 @@ static esp_err_t record_post(httpd_req_t *req)
             return ESP_OK;
         }
         g_hold.store(false);
+        g_rec_auto.store(false);  // a person started this one, so a page is there to set the time
         g_want_record.store(true);
     } else {
         g_want_record.store(false);
@@ -1385,6 +1471,29 @@ static esp_err_t auto_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t busclock_post(httpd_req_t *req)
+{
+    if (!allowed(req)) {
+        return ESP_OK;
+    }
+    char query[32];
+    char value[4];
+    if (httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK || !sdp::query_value(query, "on", value, sizeof value)) {
+        reply(req, "400 Bad Request", "on=1 or on=0");
+        return ESP_OK;
+    }
+    bool on = value[0] == '1';
+    g_bus_option.store(on);
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_u8(handle, NVS_BUSCLOCK_KEY, on ? 1 : 0);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+    reply_ok(req);
+    return ESP_OK;
+}
+
 static void add_route(httpd_handle_t server, const char *uri, httpd_method_t method, esp_err_t (*handler)(httpd_req_t *))
 {
     static httpd_uri_t routes[16];
@@ -1411,6 +1520,7 @@ void sd_register(httpd_handle_t server)
     add_route(server, "/sd/mount", HTTP_POST, mount_post);
     add_route(server, "/sd/record", HTTP_POST, record_post);
     add_route(server, "/sd/auto", HTTP_POST, auto_post);
+    add_route(server, "/sd/busclock", HTTP_POST, busclock_post);
     add_route(server, "/sd/mark", HTTP_POST, mark_post);
 }
 
@@ -1424,14 +1534,18 @@ void sd_start()
     quiet_the_card_drivers();
     nvs_handle_t handle;
     uint8_t automatic = 0;
+    uint8_t battery_clock = 0;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
         nvs_get_u8(handle, NVS_AUTO_KEY, &automatic);
+        nvs_get_u8(handle, NVS_BUSCLOCK_KEY, &battery_clock);
         nvs_close(handle);
     }
     g_auto_record.store(automatic != 0);
+    g_bus_option.store(battery_clock != 0);
     set_message("Looking for a card...");
-    ESP_LOGI(TAG, "SD card: MOSI GPIO%d, MISO GPIO%d, CLK GPIO%d, no chip select; start recording by itself: %s",
-             CONFIG_S01_SD_MOSI_GPIO, CONFIG_S01_SD_MISO_GPIO, CONFIG_S01_SD_CLK_GPIO, automatic ? "on" : "off");
+    ESP_LOGI(TAG, "SD card: MOSI GPIO%d, MISO GPIO%d, CLK GPIO%d, no chip select; start recording by itself: %s; time from the battery: %s",
+             CONFIG_S01_SD_MOSI_GPIO, CONFIG_S01_SD_MISO_GPIO, CONFIG_S01_SD_CLK_GPIO, automatic ? "on" : "off",
+             battery_clock ? "on" : "off");
     // The card tasks run on core 0 beside the WiFi stack, below the web server in priority.
     xTaskCreatePinnedToCore(manager_task, "sd-mgr", 7168, nullptr, 4, nullptr, 0);
     xTaskCreatePinnedToCore(worker_task, "sd-work", 8192, nullptr, 3, nullptr, 0);

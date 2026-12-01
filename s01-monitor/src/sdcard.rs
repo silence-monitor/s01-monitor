@@ -31,6 +31,7 @@ pub enum Kind {
     Mount,
     Record,
     Auto,
+    BusClock,
     Mark,
 }
 
@@ -148,6 +149,12 @@ pub fn auto(on: bool) -> Request {
     post(Kind::Auto, format!("/sd/auto?on={}", u8::from(on)), "")
 }
 
+/// Whether a recording the unit starts by itself, with no page having set the
+/// time, takes the time from the battery's clock.
+pub fn bus_clock(on: bool) -> Request {
+    post(Kind::BusClock, format!("/sd/busclock?on={}", u8::from(on)), "")
+}
+
 /// A marker for the unit's recording. The unit takes at most 63 bytes.
 pub fn mark(text: &str) -> Request {
     let mut cut = String::new();
@@ -222,6 +229,14 @@ pub struct Status {
     pub record_lost: u64,
     pub auto: bool,
     pub clock: bool,
+    /// Where the unit's clock came from: `page`, `battery` or `none`. Empty from
+    /// a unit whose firmware does not say.
+    pub clock_src: String,
+    /// The unit says it has the battery-clock option (older firmware does not).
+    pub has_bus_option: bool,
+    pub bus_option: bool,
+    /// The unit has read a usable time from the battery.
+    pub bus_seen: bool,
     pub heap_free: u64,
 }
 
@@ -262,6 +277,12 @@ pub fn parse_status(text: &str) -> Status {
             "record_lost" => s.record_lost = number(),
             "auto" => s.auto = flag(),
             "clock" => s.clock = flag(),
+            "clock_src" => s.clock_src = value.trim().to_string(),
+            "bus_option" => {
+                s.has_bus_option = true;
+                s.bus_option = flag();
+            }
+            "bus_seen" => s.bus_seen = flag(),
             "heap_free" => s.heap_free = number(),
             _ => {}
         }
@@ -704,7 +725,8 @@ mod tests {
     fn a_status_is_read_field_by_field() {
         let text = "state ready\nmessage \ncard_name SD16G\ncard_type SDHC\ncard_bytes 15931539456\ntotal_bytes 15900000000\n\
                     free_bytes 14000000000\nspace_known 1\nbusy none\nbusy_done 0\nbusy_total 0\nrecording 1\nrecord_wanted 1\n\
-                    record_file /recordings/rec-20261119-214501.log\nrecord_frames 1200\nrecord_bytes 70000\nrecord_lost 3\nauto 1\nclock 1\nheap_free 90000\n";
+                    record_file /recordings/20261119_214501.log\nrecord_frames 1200\nrecord_bytes 70000\nrecord_lost 3\nauto 1\nclock 1\n\
+                    clock_src battery\nbus_option 1\nbus_seen 1\nheap_free 90000\n";
         let s = parse_status(text);
         assert_eq!(s.state, CardState::Ready);
         assert_eq!(s.card_name, "SD16G");
@@ -714,7 +736,18 @@ mod tests {
         assert_eq!(s.busy, None);
         assert_eq!(s.record_frames, 1200);
         assert_eq!(s.record_lost, 3);
-        assert_eq!(s.record_file, "/recordings/rec-20261119-214501.log");
+        assert_eq!(s.record_file, "/recordings/20261119_214501.log");
+        assert_eq!(s.clock_src, "battery");
+        assert!(s.has_bus_option && s.bus_option && s.bus_seen);
+    }
+
+    #[test]
+    fn a_unit_with_older_firmware_has_no_battery_clock_option() {
+        let s = parse_status("state ready\nauto 1\nclock 1\n");
+        assert!(!s.has_bus_option && !s.bus_option && !s.bus_seen);
+        assert_eq!(s.clock_src, "");
+        assert!(bus_clock(true).url.ends_with("/sd/busclock?on=1"));
+        assert!(bus_clock(false).url.ends_with("/sd/busclock?on=0"));
     }
 
     #[test]
